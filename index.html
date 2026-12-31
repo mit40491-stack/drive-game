@@ -3,11 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#080b10">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="極速車道">
 <title>極速車道 · 直幅卷軸駕駛</title>
 <style>
   *{box-sizing:border-box}
-  html,body{height:100%;margin:0;overflow:hidden;background:radial-gradient(circle at 50% 0%,#16202b 0%,#080b10 55%,#05070a 100%);
-    font-family:"Segoe UI","Microsoft JhengHei",system-ui,sans-serif}
+  html,body{height:100%;margin:0;overflow:hidden;overscroll-behavior:none;-webkit-text-size-adjust:100%;
+    background:radial-gradient(circle at 50% 0%,#16202b 0%,#080b10 55%,#05070a 100%);
+    font-family:"Segoe UI","Microsoft JhengHei",system-ui,sans-serif;
+    -webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  body{touch-action:none}                       /* 手機：禁止下拉重新整理、拖曳回彈 */
   #stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
   #game{
     display:block;
@@ -114,6 +122,7 @@ const SPEED_MAX  = Math.max.apply(null, GEAR_TOP);
 
 /* 保險 / 文件 / 商店 */
 const INSURANCE_DEFAULT = 10000;   /* 每局預設保險金 */
+const COIN_VALUE        = 5000;    /* 一枚金幣的分數（＝金錢）獎勵 */
 const DOCS_DEFAULT      = 3;       /* 預設文件（生命）數 */
 const PRICE_INS         = 2000;    /* 加購保險金價格 */
 const INS_ADD           = 2500;    /* 每次加購增加的保險金 */
@@ -127,13 +136,24 @@ let peds = [], floats = [];
 let leftover = null;              // 機器人出動後留在原地的母車
 let mode = 'drive', deployT = 0;  // drive | deploy | robot
 let speed = 0, gearIdx = 1, clutch = false, shiftT = 0, denyT = 0, hasDriven = false;
-let dist = 0, score = 0, coinScore = 0;
+let dist = 0, score = 0, coinScore = 0, coinCnt = 0;
 let scrollY = 0, spawnT = 0, coinT = 0, invuln = 0, pedT = 8;
 let shake = 0, flash = 0, gameOverT = 0, timeMs = 0;
 let pointerActive = false, pointerX = 0;
 
 /* ───────── 手機觸控 UI（觸控裝置才顯示；桌機完全不受影響） ───────── */
-let touchUI = (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) || ('ontouchstart' in window);
+/* 是否為手機／平板：主指標是觸控、無法 hover、有觸控點數 → 開場就直接用觸控按鈕版面 */
+function detectTouchUI(){
+  const mm = window.matchMedia;
+  try{
+    if(mm && mm('(pointer: coarse)').matches) return true;                       /* 手機、平板 */
+    if(mm && mm('(hover: none) and (any-pointer: coarse)').matches) return true;  /* 同類裝置的保險 */
+    if('ontouchstart' in window && navigator.maxTouchPoints > 0 && mm && mm('(hover: none)').matches) return true;     /* iOS / Android WebView（觸控筆電還是有 hover → 不誤判） */
+    if(mm && mm('(any-pointer: coarse)').matches && !mm('(pointer: fine)').matches) return true;
+  }catch(err){}
+  return false;
+}
+let touchUI = detectTouchUI();
 let clutchHoldId = null;                       /* 按著離合器的那根手指 */
 const TB_CLUTCH = {x: 16,  y: 634, w: 152, h: 82};
 const TB_SIREN  = {x: 176, y: 634, w: 68,  h: 38};
@@ -150,6 +170,7 @@ let engineOn = true, stallT = 0, brakeFx = 0;         /* X 緊急剎車 → 沒�
 let cross = null, crossT = 0, crossNext = 18, pedHits = 0;   /* 十字路口（紅綠燈＋斑馬線）與撞到的路人數 */
 let save = loadSave();
 let money = save.money, best = save.best, vehIdx = save.veh;
+let career = save.career;                       /* 生涯紀錄：擊殺 / 金幣 / 里程 / 場次（存 localStorage） */
 let robotCrash = false;
 let spawnCounts = {};
 
@@ -159,16 +180,28 @@ function loadSave(){
   if(!s || typeof s !== 'object'){
     let oldBest = 0;
     try{ oldBest = parseInt(localStorage.getItem('jisu_game_best') || '0', 10) || 0; }catch(e){}
-    return {money: 0, best: oldBest, veh: 0};
+    return {money: 0, best: oldBest, veh: 0, career: {kills: 0, coins: 0, km: 0, runs: 0}};
   }
+  const c = (s.career && typeof s.career === 'object') ? s.career : {};
   return {
     money: Math.max(0, Math.floor(+s.money || 0)),
     best: Math.max(0, Math.floor(+s.best || 0)),
-    veh: Math.max(0, Math.min(2, Math.floor(+s.veh || 0)))
+    veh: Math.max(0, Math.min(2, Math.floor(+s.veh || 0))),
+    career: {
+      kills: Math.max(0, Math.floor(+c.kills || 0)),     /* 累計撞到的路人（骷髏數） */
+      coins: Math.max(0, Math.floor(+c.coins || 0)),     /* 累計吃到的金幣 */
+      km: Math.max(0, +c.km || 0),                        /* 累計里程 */
+      runs: Math.max(0, Math.floor(+c.runs || 0))         /* 累計場次 */
+    }
   };
 }
 function saveSave(){
-  try{ localStorage.setItem('jisu_save_v1', JSON.stringify({money: money, best: best, veh: vehIdx})); }catch(e){}
+  try{
+    localStorage.setItem('jisu_save_v1', JSON.stringify({
+      money: money, best: best, veh: vehIdx,
+      career: {kills: career.kills, coins: career.coins, km: Math.round(career.km * 100) / 100, runs: career.runs}
+    }));
+  }catch(e){}
 }
 
 /* ───────── 音效（WebAudio 小合成器） ───────── */
@@ -264,7 +297,7 @@ function reset(){
   engineOn = true; stallT = 0; brakeFx = 0;
   cross = null; crossT = 0; crossNext = 15 + Math.random() * 9; pedHits = 0;
   speed = 0; gearIdx = 2; clutch = false; clutchHoldId = null; shiftT = 0; denyT = 0; hasDriven = false;
-  dist = 0; score = 0; coinScore = 0;
+  dist = 0; score = 0; coinScore = 0; coinCnt = 0;
   scrollY = 0; spawnT = 2.0; coinT = 1.4; invuln = 0; pedT = 9;
   shake = 0; flash = 0; gameOverT = 0; newRecord = false;
   insFlash = 0; insLoss = 0; insLostDoc = false;
@@ -522,6 +555,11 @@ function gameOver(){
   /* 結算：得分換成金錢存檔 */
   money += score;
   if(score > best){ best = score; newRecord = true; }
+  /* 生涯紀錄：擊殺（撞到的路人）／金幣／里程／場次 */
+  career.kills += pedHits;
+  career.coins += coinCnt;
+  career.km += dist / 1000;
+  career.runs += 1;
   saveSave();
 }
 
@@ -819,7 +857,8 @@ function update(dt){
     if(c.y > H + 60 || c.x < rb.l + 12 || c.x > rb.r - 12){ coins.splice(i, 1); continue; }
     if(Math.abs(c.x - player.x) < 32 && Math.abs(c.y - (player.y - 4)) < 52){
       coins.splice(i, 1);
-      coinScore += 25;
+      coinScore += COIN_VALUE; coinCnt++;
+      floatText(c.x, c.y - 14, '+' + COIN_VALUE.toLocaleString(), '#ffe08a');
       playCoin();
       burst(c.x, c.y, '#ffd54a', 10);
     }
@@ -1948,6 +1987,23 @@ function drawMenu(){
 
   drawButton(110, 590, 200, 58, '開始遊戲', touchUI ? '點一下開始' : 'Enter / 點擊');
 
+  /* 生涯紀錄（存 localStorage，同一台裝置／同一個瀏覽器會累積） */
+  panel(40, 660, W - 80, 50);
+  const ci = [
+    ['骷髏 累計', '×' + career.kills, '#ff8a8a'],
+    ['金幣 累計', '×' + career.coins, '#ffd166'],
+    ['總里程', career.km.toFixed(1) + ' km', '#9ddcff'],
+    ['場次', career.runs + ' 場', '#cfe6ff']
+  ];
+  for(let i = 0; i < ci.length; i++){
+    const cx = 58 + i * 84;
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    ctx.font = '600 9.5px ' + FONT; ctx.fillStyle = 'rgba(150,180,210,.8)';
+    ctx.fillText(ci[i][0], cx, 678);
+    ctx.font = 'bold 14px ' + FONT; ctx.fillStyle = ci[i][2];
+    ctx.fillText(ci[i][1], cx, 698);
+  }
+
   /* 操作說明（畫在按鈕之後，避免被按鈕光暈蓋住） */
   ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
   ctx.font = '600 11px ' + FONT; ctx.fillStyle = 'rgba(176,202,230,.95)';
@@ -2014,8 +2070,13 @@ function drawGameOver(){
     ctx.font = 'bold 14px ' + FONT; ctx.fillStyle = '#ff6b6b';
     ctx.fillText('救災機器人撞毀　-' + ROBOT_PEN.toLocaleString(), W/2, 470);
   }
+  /* 本局／生涯紀錄 */
+  ctx.font = '600 12px ' + FONT; ctx.fillStyle = 'rgba(170,196,224,.9)';
+  ctx.fillText('本局　骷髏 ×' + pedHits + '　金幣 ×' + coinCnt, W/2, 470 + (robotCrash ? 20 : 0));
+  ctx.font = '600 11px ' + FONT; ctx.fillStyle = 'rgba(150,178,208,.85)';
+  ctx.fillText('生涯　骷髏 ×' + career.kills + '　金幣 ×' + career.coins + '　' + career.km.toFixed(1) + ' km　' + career.runs + ' 場', W/2, 488 + (robotCrash ? 20 : 0));
 
-  drawButton(110, 486, 200, 62, '回到主選單', 'Enter / 點擊');
+  drawButton(110, 504, 200, 56, '回到主選單', touchUI ? '點一下' : 'Enter / 點擊');
 }
 
 function drawOverlay(){
@@ -2250,6 +2311,9 @@ window.__jisu = {
   get engineOn(){ return engineOn; },
   get stallT(){ return stallT; },
   get pedHits(){ return pedHits; },
+  get coinCnt(){ return coinCnt; },
+  get career(){ return JSON.parse(JSON.stringify(career)); },
+  spawnCoin(dx, dy){ coins.push({x: (player ? player.x : 210) + (dx || 0), y: (player ? player.y : 600) - 4 + (dy || 0), r: 12, t: 0}); },
   get cross(){ return cross ? {y: Math.round(cross.y), red: cross.red, pedLeft: cross.pedLeft} : null; },
   forceCross(red, y){
     startCross(red !== false, y === undefined ? 120 : y);
@@ -2264,6 +2328,7 @@ window.__jisu = {
   setRoad(m){ roadMode = m; },
   hitTest(kind){ if(kind === 'ped') hitObstacle('ped', peds[0] || {}, PED_PEN, '路人'); else hitObstacle('car', enemies[0], enemies[0] ? enemies[0].type.pen : 5000, ''); },
   hit(pen){ hitObstacle('car', {}, pen, 'test'); },
+  die(){ gameOver(); },
   pick(spd){ return pickCarType(spd).id; },
   spawn(id, y, lane, yr){
     const tp = CAR_TYPES.find(t => t.id === id) || CAR_TYPES[0];
