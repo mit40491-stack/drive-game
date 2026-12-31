@@ -129,6 +129,12 @@ const INS_ADD           = 2500;    /* 每次加購增加的保險金 */
 const PRICE_DOC         = 1500;    /* 加購一份車禍報告的價格 */
 const DEPLOY_T          = 2.1;     /* 救災機器人滑出動畫秒數 */
 
+/* 滅火 / 送醫 */
+const FIRE_SCORE   = 10000;        /* 滅火成功加分 */
+const RESCUE_SCORE = 5000;         /* 送醫成功加分 */
+const SPRAY_T      = 1.15;         /* 射水持續時間（秒） */
+const ACTION_BTN   = {x: 110, y: 366, w: 200, h: 56};   /* 滅火／送醫 按鈕 */
+
 /* ───────── 狀態 ───────── */
 let state = 'menu';               // menu | playing | paused | gameover
 let player, enemies = [], coins = [], parts = [], decor = [];
@@ -139,7 +145,7 @@ let speed = 0, gearIdx = 1, clutch = false, shiftT = 0, denyT = 0, hasDriven = f
 let dist = 0, score = 0, coinScore = 0, coinCnt = 0;
 let scrollY = 0, spawnT = 0, coinT = 0, invuln = 0, pedT = 8;
 let shake = 0, flash = 0, gameOverT = 0, timeMs = 0;
-let pointerActive = false, pointerX = 0;
+let pointerActive = false, pointerX = 0, pointerY = 0;
 
 /* ───────── 手機觸控 UI（觸控裝置才顯示；桌機完全不受影響） ───────── */
 /* 是否為手機／平板：主指標是觸控、無法 hover、有觸控點數 → 開場就直接用觸控按鈕版面 */
@@ -166,7 +172,10 @@ let insurance = INSURANCE_DEFAULT, insFlash = 0, insLoss = 0, insLostDoc = false
 let docMax = DOCS_DEFAULT, docHp = DOCS_DEFAULT;
 let roadMode = 0, closedL = 0, closedR = 0, roadT = 0, roadNext = 14, roadWarnT = 0;
 let siren = false, sirenBeepT = 0, sirenHi = false;   /* R 鍵警報器（鳴笛＋閃紅燈，前車靠邊避讓） */
-let engineOn = true, stallT = 0, brakeFx = 0;         /* X 緊急剎車 → 沒打回 N/P 就熄火（G 重新發動） */
+let engineOn = true, stallT = 0, brakeFx = 0, braking = false;         /* X 緊急剎車 → 沒打回 N/P 就熄火（G 重新發動） */
+let autoMerge = false;                                              /* 開局從最側邊車道起步後自動切回中間車道 */
+let fireWarnT = 0;
+let fireWarnM = null;          /* 前方 300 m 內有火災現場（顯示距離 m） */
 let cross = null, crossT = 0, crossNext = 18, pedHits = 0;   /* 十字路口（紅綠燈＋斑馬線）與撞到的路人數 */
 let save = loadSave();
 let money = save.money, best = save.best, vehIdx = save.veh;
@@ -174,19 +183,46 @@ let career = save.career;                       /* 生涯紀錄：擊殺 / 金�
 let robotCrash = false;
 let spawnCounts = {};
 
+/* ── 火災滅火 / 救護車送醫 / 後車追撞 ── */
+let rears = [];                   /* 後方追撞車（停車且沒開警報器才會出現） */
+let sprayT = 0, sprayTarget = null, sprayDir = 1, sprayOk = false, sprayHit = false;
+let slideV = 0, slideDir = 0, slideMode = '';        /* 沒打 P 檔的滑動：'spray' 撞路邊 | 'ambu' 滑出畫面 */
+let fireHint = null;              /* 目前停車範圍內的起火車輛 */
+let rescue = null;                /* 救護車送醫小遊戲 {x, y, carrying, ipx, ipy, t} */
+let injured = null;               /* 本局場上的傷者（上次撞到人的位置） */
+let bonusScore = 0;               /* 滅火 / 送醫加分（計入分數） */
+let carLost = false;              /* 車輛遺失（救護車滑出畫面） */
+let noDocsNext = false;           /* 下一局開始沒有車禍報告 */
+let injuredAt = null;             /* {d, x}＝上次撞到人的里程與位置（存檔） */
+let noDocsSave = false;           /* 存檔：下一局沒有車禍報告 */
+let stopT = 0, rearT = 0;
+injuredAt = save.injured || null;
+noDocsSave = !!save.noDocs;
+/* 路邊隨機火災點位（停在路邊就能滅火）＋ 遺失的救護車（要開去停旁邊找回） */
+let spotFires = [], spotFireT = 5.5;
+let lostAmbu = save.lostAmbu || null;      /* {d, x}：下次開局在 d 公尺處，找回前選單不能選救護車 */
+let foundMsgT = 0;
+
 function loadSave(){
   let s = null;
   try{ s = JSON.parse(localStorage.getItem('jisu_save_v1') || 'null'); }catch(e){}
   if(!s || typeof s !== 'object'){
     let oldBest = 0;
     try{ oldBest = parseInt(localStorage.getItem('jisu_game_best') || '0', 10) || 0; }catch(e){}
-    return {money: 0, best: oldBest, veh: 0, career: {kills: 0, coins: 0, km: 0, runs: 0}};
+    return {money: 0, best: oldBest, veh: 0, career: {kills: 0, coins: 0, km: 0, runs: 0},
+            injured: null, noDocs: false, lostAmbu: null};
   }
+  const la = (s.lostAmbu && typeof s.lostAmbu === 'object' && isFinite(s.lostAmbu.d))
+    ? {d: Math.max(0, +s.lostAmbu.d), x: Math.max(0, Math.min(420, +s.lostAmbu.x || 388))} : null;
   const c = (s.career && typeof s.career === 'object') ? s.career : {};
+  const inj = (s.injured && typeof s.injured === 'object' && isFinite(s.injured.d)) ? {d: Math.max(0, +s.injured.d), x: Math.max(0, Math.min(420, +s.injured.x || 210))} : null;
   return {
     money: Math.max(0, Math.floor(+s.money || 0)),
     best: Math.max(0, Math.floor(+s.best || 0)),
     veh: Math.max(0, Math.min(2, Math.floor(+s.veh || 0))),
+    injured: inj,                                        /* 上次撞到人的位置（開救護車去救） */
+    noDocs: !!s.noDocs,                                  /* 車輛遺失 → 下一局沒有車禍報告 */
+    lostAmbu: la,                                        /* 遺失的救護車（下次開局在 d 公尺處找回） */
     career: {
       kills: Math.max(0, Math.floor(+c.kills || 0)),     /* 累計撞到的路人（骷髏數） */
       coins: Math.max(0, Math.floor(+c.coins || 0)),     /* 累計吃到的金幣 */
@@ -199,6 +235,7 @@ function saveSave(){
   try{
     localStorage.setItem('jisu_save_v1', JSON.stringify({
       money: money, best: best, veh: vehIdx,
+      injured: injuredAt, noDocs: noDocsSave, lostAmbu: lostAmbu,
       career: {kills: career.kills, coins: career.coins, km: Math.round(career.km * 100) / 100, runs: career.runs}
     }));
   }catch(e){}
@@ -289,15 +326,22 @@ function makeTree(y){
 
 function reset(){
   const sz = vehSize(VEHICLES[vehIdx].img);
-  player = {x: laneCenter(1), y: playerY(sz.h), targetX: laneCenter(1), lane: 1, w: sz.w, h: sz.h, tilt: 0};
+  player = {x: laneCenter(0), y: playerY(sz.h), targetX: laneCenter(0), lane: 0, w: sz.w, h: sz.h, tilt: 0};
+  autoMerge = true;                       /* 開局從最側邊車道起步，動起來才切進中間車道 */
   enemies = []; coins = []; parts = []; peds = []; floats = [];
   leftover = null; mode = 'drive'; deployT = 0; robotCrash = false; spawnCounts = {};
   siren = false; sirenBeepT = 0; sirenHi = false;
-  steerL = false; steerR = false;
-  engineOn = true; stallT = 0; brakeFx = 0;
+  steerL = false; steerR = false; walkU = false; walkD = false;
+  engineOn = true; stallT = 0; brakeFx = 0; braking = false;
   cross = null; crossT = 0; crossNext = 15 + Math.random() * 9; pedHits = 0;
   speed = 0; gearIdx = 2; clutch = false; clutchHoldId = null; shiftT = 0; denyT = 0; hasDriven = false;
-  dist = 0; score = 0; coinScore = 0; coinCnt = 0;
+  dist = 0; score = 0; coinScore = 0; coinCnt = 0; bonusScore = 0;
+  rears = []; sprayT = 0; sprayTarget = null; sprayOk = false; sprayHit = false;
+  spotFires = []; spotFireT = 5.5; fireWarnM = null;
+  slideV = 0; slideDir = 0; slideMode = ''; fireHint = null; rescue = null;
+  carLost = false; stopT = 0; rearT = 0;
+  /* 救護車：上次撞到人的位置會留著一位傷者（等救護車停旁邊送醫） */
+  injured = (VEHICLES[vehIdx].id === 'ambu' && injuredAt) ? {x: injuredAt.x, d: injuredAt.d} : null;
   scrollY = 0; spawnT = 2.0; coinT = 1.4; invuln = 0; pedT = 9;
   shake = 0; flash = 0; gameOverT = 0; newRecord = false;
   insFlash = 0; insLoss = 0; insLostDoc = false;
@@ -309,7 +353,9 @@ function reset(){
 }
 
 function start(){
+  if(vehLocked(vehIdx)) vehIdx = 0;                  /* 救護車遺失中 → 不能開它出車 */
   reset();
+  if(noDocsSave){ noDocsSave = false; saveSave(); }   /* 「車輛遺失」的懲罰只算下一局 */
   state = 'playing';
   ac();
   playStart();
@@ -318,7 +364,8 @@ function start(){
 /* 回到主選單（結算後整備） */
 function toMenu(){
   insurance = INSURANCE_DEFAULT;
-  docMax = DOCS_DEFAULT;
+  docMax = noDocsSave ? 0 : DOCS_DEFAULT;     /* 上一局「車輛遺失」→ 這局沒有車禍報告可用 */
+  if(lostAmbu && VEHICLES[vehIdx].id === 'ambu') vehIdx = 0;   /* 救護車還沒找回 → 不能選它 */
   reset();
   state = 'menu';
   jiahongUsed = false;                 /* 回到選單就能再請一次佳宏 */
@@ -363,19 +410,38 @@ function askJiahong(){
 
 /* 左右＝在開放路面內自由橫移（不再一次跳一整個車道）；輕點＝微調、按住＝持續橫移 */
 const STEER_SPEED = 300;     /* px/s */
-let steerL = false, steerR = false;
+let steerL = false, steerR = false, walkU = false, walkD = false;
+/* N / P 檔靜止停著不能左右換車道：車子真的在動（起步後）才可以移動 */
+function canLateral(){
+  return !!player && mode !== 'deploy' && !rescue && Math.abs(speed) > 4;
+}
 function steerNudge(d){
   if(state !== 'playing' || mode === 'deploy' || !player) return;
+  if(!canLateral()) return;
   pointerActive = false;
   player.targetX += d * 20;
 }
 
 /* 選車（主選單） */
+/* 救護車遺失中（lostAmbu）→ 選單鎖住，不能選它出車 */
+function vehLocked(i){ return !!lostAmbu && VEHICLES[i].id === 'ambu'; }
+
 function pickVeh(d){
   if(state !== 'menu') return;
-  vehIdx = (vehIdx + d + VEHICLES.length) % VEHICLES.length;
+  let n = vehIdx;
+  for(let i = 0; i < VEHICLES.length; i++){
+    n = (n + d + VEHICLES.length) % VEHICLES.length;
+    if(!vehLocked(n)){ vehIdx = n; break; }
+  }
   saveSave();
   ac(); tone(560, 0.07, 'triangle', 0.04, 720);
+}
+
+function selectVeh(i){
+  if(state !== 'menu' || i < 0 || i >= VEHICLES.length || vehLocked(i)) return false;
+  vehIdx = i; saveSave();
+  ac(); tone(560, 0.07, 'triangle', 0.04, 720);
+  return true;
 }
 
 /* 進／退檔：一定要踩著離合器（空白鍵） */
@@ -428,10 +494,10 @@ function toggleSiren(){
   tone(siren ? 900 : 420, 0.10, 'square', 0.04, siren ? 1250 : 300);
 }
 
-/* X 鍵緊急剎車：速度直接歸零；沒在 1.1 秒內打回 N 或 P 就熄火 */
+/* X 鍵緊急剎車：真的減速到停（拉長煞車距離、不再瞬間歸零）；沒在 1.1 秒內打回 N 或 P 就熄火 */
 function emergencyBrake(){
   if(state !== 'playing' || mode === 'deploy' || !engineOn) return;
-  speed = 0;
+  braking = true;
   brakeFx = 0.55;
   shake = Math.max(shake, 7);
   tone(240, 0.20, 'sawtooth', 0.08, 80);
@@ -493,6 +559,155 @@ function drawFloats(){
   }
 }
 
+/* ───────── 火災滅火 / 救護車送醫 / 後車追撞 ───────── */
+function loseDoc(msg){
+  docHp = Math.max(0, docHp - 1);
+  insLostDoc = true; insFlash = 1.8; insLoss = 0;
+  floatText(player.x, player.y - 76, msg || '文件 -1', '#ffd166');
+  if(docHp <= 0){
+    if(VEHICLES[vehIdx].robot && mode === 'drive') startDeploy();
+    else gameOver();
+  }
+}
+
+/* 場上傷者的螢幕座標（只有救護車出勤、且上次撞到人的里程才會出現） */
+function injuredPos(){
+  if(!injured || !player) return null;
+  return {x: injured.x, y: player.y - (injured.d - dist) * 12};
+}
+
+/* 可以滅火的起火車輛：不能開救護車、車要停住（時速 0）、停在起火車周圍 */
+function fireCandidate(){
+  if(mode !== 'drive' || rescue || !player) return null;
+  if(VEHICLES[vehIdx].id === 'ambu') return null;
+  if(Math.abs(speed) > 6) return null;
+  let best = null, bd = 1e9;
+  for(const e of enemies){
+    if(!e.burn) continue;
+    const dx = Math.abs(e.x - player.x), dy = Math.abs(e.y - player.y);
+    if(dx < 130 && dy < 160 && dx + dy < bd){ bd = dx + dy; best = e; }
+  }
+  for(const f of spotFires){
+    if(!f.burn) continue;
+    const dx = Math.abs(f.x - player.x), dy = Math.abs(f.y - player.y);
+    if(dx < 150 && dy < 160 && dx + dy < bd){ bd = dx + dy; best = f; }
+  }
+  return best;
+}
+
+/* 遺失的救護車在路上的位置（車道外路邊） */
+function lostAmbuPos(){
+  if(!lostAmbu || !player) return null;
+  return {x: lostAmbu.x, y: player.y - (lostAmbu.d - dist) * 12};
+}
+
+/* 可以把車停在遺失的救護車旁 → 找回 */
+function recoverCandidate(){
+  if(mode !== 'drive' || rescue || !player || !lostAmbu) return null;
+  if(VEHICLES[vehIdx].id === 'ambu') return null;
+  if(Math.abs(speed) > 6) return null;
+  const lp = lostAmbuPos();
+  if(!lp || lp.y < 40 || lp.y > H - 40) return null;
+  if(Math.abs(lp.y - player.y) > 150 || Math.abs(lp.x - player.x) > 145) return null;
+  return lp;
+}
+
+function startRecover(){
+  if(!recoverCandidate()) return;
+  lostAmbu = null; saveSave();
+  foundMsgT = 2.4;
+  floatText(player.x, player.y - 96, '救護車已找回！', '#9fe8ff');
+  burst(player.x, player.y - 18, '#9fe8ff', 18);
+  ac(); tone(720, 0.12, 'triangle', 0.05, 980);
+  setTimeout(()=>tone(1080, 0.18, 'triangle', 0.05, 1420), 140);
+}
+
+/* 按鈕動作（鍵盤 / 點擊共用） */
+function doAction(){
+  const ak = actionKind();
+  if(ak === 'fire') startSpray();
+  else if(ak === 'rescue') startRescue();
+  else if(ak === 'recover') startRecover();
+  return ak;
+}
+
+/* 可以送醫：救護車、停住、停在傷者旁邊 */
+function rescueCandidate(){
+  if(mode !== 'drive' || rescue || !player) return null;
+  if(VEHICLES[vehIdx].id !== 'ambu' || !injured) return null;
+  if(Math.abs(speed) > 6) return null;
+  const ip = injuredPos();
+  if(!ip || ip.y < 50 || ip.y > H - 60) return null;
+  if(Math.abs(ip.x - player.x) > 100 || Math.abs(ip.y - player.y) > 150) return null;
+  return ip;
+}
+
+/* 目前該顯示哪個動作按鈕：'fire' | 'rescue' | null */
+function actionKind(){
+  if(state !== 'playing' || mode !== 'drive' || rescue || sprayT > 0) return null;
+  if(fireCandidate()) return 'fire';
+  if(rescueCandidate()) return 'rescue';
+  if(recoverCandidate()) return 'recover';
+  return null;
+}
+
+/* 按下「滅火」：射水（有打 P 檔才滅得成，沒打 → 後座力把車推去撞路邊） */
+function startSpray(){
+  const e = fireCandidate();
+  if(!e || sprayT > 0) return;
+  sprayTarget = e; sprayT = SPRAY_T;
+  sprayDir = (e.x >= player.x) ? 1 : -1;
+  sprayOk = (gearIdx === 1);
+  if(!sprayOk){
+    slideDir = -sprayDir; slideV = 40; slideMode = 'spray';
+    floatText(player.x, player.y - 98, '沒打 P 檔 ・ 車子被水柱推走！', '#ff9a9a');
+  }
+  ac(); tone(520, 0.5, 'sine', 0.05, 900);
+}
+
+function extinguish(){
+  const e = sprayTarget;
+  if(e) e.burn = false;
+  bonusScore += FIRE_SCORE;
+  floatText(e ? e.x : player.x, (e ? e.y : player.y) - 50, '滅火成功 +' + FIRE_SCORE.toLocaleString(), '#8fe3ff');
+  ac(); tone(880, 0.14, 'triangle', 0.05, 1320);
+  setTimeout(()=>tone(1180, 0.18, 'triangle', 0.05, 1560), 130);
+}
+
+/* 按下「送醫」：兩位救護人員推擔架下車，玩家改為控制他們 */
+function startRescue(){
+  const ip = rescueCandidate();
+  if(!ip || rescue) return;
+  rescue = {x: clamp(player.x + (ip.x >= player.x ? 34 : -34), 26, W - 26),
+            y: clamp(player.y + 58, 150, H - 110),
+            carrying: false, ipx: ip.x, ipy: ip.y, t: 0};
+  if(gearIdx !== 1){
+    slideDir = Math.random() < 0.5 ? -1 : 1; slideV = 24; slideMode = 'ambu';
+    floatText(player.x, player.y - 98, '沒打 P 檔 ・ 救護車滑走了！', '#ff9a9a');
+  }
+  ac(); tone(620, 0.12, 'triangle', 0.05, 880);
+}
+
+function rescueDone(){
+  bonusScore += RESCUE_SCORE;
+  floatText(player.x, player.y - 92, '送醫成功 +' + RESCUE_SCORE.toLocaleString(), '#9fe8ff');
+  injured = null; injuredAt = null; saveSave();
+  rescue = null;
+  ac(); tone(880, 0.12, 'triangle', 0.05, 1320);
+  setTimeout(()=>tone(1180, 0.16, 'triangle', 0.05, 1560), 130);
+}
+
+/* 救護車滑出畫面 → 車輛遺失（下一局沒有車禍報告可用；遺失的車要下次開車去 500m 後找回） */
+function loseAmbulance(){
+  carLost = true;
+  noDocsSave = true;
+  lostAmbu = {d: Math.floor(dist) + 500, x: slideDir < 0 ? 32 : 388};   /* 下次開局在 500m 後的路邊 */
+  saveSave();
+  rescue = null; slideV = 0; slideMode = '';
+  floatText(player.x, clamp(player.y, 140, H - 200), '車輛遺失', '#ff8a8a');
+  gameOver();
+}
+
 /* ───────── 受傷 / 結束 ───────── */
 /* kind: 'car' | 'ped'；pen = 這次撞擊要扣的保險金 */
 function hitObstacle(kind, obj, pen, label){
@@ -503,7 +718,13 @@ function hitObstacle(kind, obj, pen, label){
   burst(player.x, player.y - 16, '#ff9a3c', 24);
   burst(player.x, player.y - 16, '#ffd54a', 12);
   if(kind === 'car') enemies = enemies.filter(x => x !== obj);
-  else { peds = peds.filter(x => x !== obj); pedHits++; }
+  else if(kind === 'rear') rears = rears.filter(x => x !== obj);
+  else {
+    peds = peds.filter(x => x !== obj); pedHits++;
+    /* 記下撞到人的位置：下一局開救護車可以回來送醫 */
+    injuredAt = {d: Math.floor(dist), x: Math.round(player.x)};
+    saveSave();
+  }
 
   /* 救災機器人：沒有保險也沒有文件，撞到直接扣 1,000,000 金幣 */
   if(mode === 'robot'){
@@ -550,6 +771,9 @@ function gameOver(){
   state = 'gameover';
   gameOverT = 0;
   shake = 26; flash = 1;
+  /* 收掉場上的臨時狀態（救護人員／滑動／射水／後車） */
+  rescue = null; slideV = 0; slideDir = 0; slideMode = '';
+  sprayT = 0; sprayTarget = null; rears = [];
   burst(player.x, player.y, '#ff6b35', 40);
   burst(player.x, player.y, '#ffd166', 22);
   /* 結算：得分換成金錢存檔 */
@@ -591,7 +815,7 @@ function update(dt){
   /* 緊急剎車的寬限期：期間車速鎖 0；打回 N/P 就没事，超過寬限期 → 熄火 */
   brakeFx = Math.max(0, brakeFx - dt);
   if(stallT > 0){
-    speed = 0;
+    if(!braking) speed = 0;                 /* 緊急煞車正在減速中就讓它減完，不再瞬間歸零 */
     stallT -= dt;
     if(gearIdx <= 2){
       stallT = 0;
@@ -614,14 +838,26 @@ function update(dt){
       speed = 0;
       invuln = 3.2;
       insurance = 0; docHp = 0;
-      /* 母車靠到右側路肩停住，機器人從旁邊接手（不倒車也不會撞到母車） */
-      leftover = {x: roadBounds().r + player.w * 0.44, y: player.y - 8, w: player.w, h: player.h};
+      /* 母車靠到右側路肩停住（完全在車道外，不會擋到機器人），機器人從旁邊接手 */
+      leftover = {x: Math.min(W - 6 - player.w / 2, ROAD_R + player.w / 2 + 5), y: player.y - 6, w: player.w, h: player.h};
       const rs = vehSize(SPR.robot);
       player.w = rs.w; player.h = rs.h; player.y = playerY(rs.h);
+      /* 現場清乾淨：換手時貼在機器人身上的障礙車一併移走，避免一接手就撞 */
+      for(let i = enemies.length - 1; i >= 0; i--){
+        const e = enemies[i];
+        if(Math.abs(e.x - player.x) < 70 && Math.abs(e.y - player.y) < 130){
+          burst(e.x, e.y, '#9fe8ff', 10); enemies.splice(i, 1);
+        }
+      }
       shake = 9; flash = 0.45;
       burst(player.x, player.y, '#9fe8ff', 26);
       tone(760, 0.30, 'triangle', 0.07, 1250);
     }
+  } else if(braking){
+    /* X 緊急煞車：以固定減速度煞停（高速煞車距離更長，避免瞬間停住的突兀感） */
+    const dec = (380 + Math.abs(speed) * 1.1) * dt;
+    speed = speed > 0 ? Math.max(0, speed - dec) : Math.min(0, speed + dec);
+    if(Math.abs(speed) < 6){ speed = 0; braking = false; }
   } else if(!engineOn || stallT > 0){
     speed = 0;
   } else if(gearIdx === 0){                                  /* R 檔：倒車 */
@@ -635,6 +871,12 @@ function update(dt){
     speed += (top - speed) * Math.min(1, dt * (speed < top ? 1.7 : 1.3));
   }
   if(Math.abs(speed) < 0.5) speed = 0;
+  if(rescue) speed = 0;                     /* 救護人員下車期間車子不動（沒打 P 檔則由滑動邏輯處理） */
+  /* 開局：從最側邊車道起步 → 動起來之後自動切進中間車道（之後仍可自由橫移） */
+  if(autoMerge && mode === 'drive' && !rescue && hasDriven && Math.abs(speed) > 25){
+    autoMerge = false;
+    player.targetX = laneCenter(1);
+  }
   shiftT = Math.max(0, shiftT - dt);
   denyT = Math.max(0, denyT - dt);
   roadWarnT = Math.max(0, roadWarnT - dt);
@@ -663,12 +905,16 @@ function update(dt){
   /* 距離與分數（倒車不倒扣里程） */
   dist = Math.max(0, dist + speed * dt / 12);
   if(dist <= 0 && speed < 0) speed = 0;
-  score = Math.floor(dist) + coinScore;
+  score = Math.floor(dist) + coinScore + bonusScore;
 
   /* 轉向：三條車道只是標線，車輛可以在開放路面內自由左右移動（限縮時邊界會自動夾住） */
   const minX = rb.l + player.w/2 + 2, maxX = rb.r - player.w/2 - 2;
   if(mode === 'deploy'){
     player.targetX = clamp(player.targetX, minX, maxX);
+  } else if(rescue){
+    player.targetX = player.x;                 /* 方向鍵／拖曳改去控制救護人員 */
+  } else if(!canLateral()){
+    player.targetX = player.x;                 /* 靜止（N/P 停著）不能換車道，要起步後才可以 */
   } else if(pointerActive){
     player.targetX = clamp(pointerX, minX, maxX);
   } else {
@@ -690,9 +936,117 @@ function update(dt){
     if(leftover.y > H + 160) leftover = null;
   }
 
+  /* ── 沒打 P 檔的滑動：水柱後座力（撞路邊損毀）／救護車（滑出畫面＝車輛遺失） ── */
+  if(slideV > 0 && slideMode){
+    slideV += (slideMode === 'spray' ? 320 : 90) * dt;
+    const nx = player.x + slideDir * slideV * dt;
+    if(slideMode === 'spray'){
+      const lo = rb.l + player.w / 2 + 2, hi = rb.r - player.w / 2 - 2;
+      if(nx <= lo || nx >= hi){
+        player.x = player.targetX = clamp(nx, lo, hi);
+        slideV = 0; slideMode = ''; sprayT = 0; sprayTarget = null;
+        shake = 18; flash = 0.4; playCrash();
+        loseDoc('車輛損毀 ・ 文件 -1');
+      } else {
+        player.x = player.targetX = nx;
+      }
+    } else {
+      player.x = player.targetX = nx;
+      if(nx < -player.w / 2 - 30 || nx > W + player.w / 2 + 30){ loseAmbulance(); return; }
+    }
+  }
+
+  /* ── 射水：撐到時間結束才滅火（沒打 P 檔會先撞路邊而失敗） ── */
+  if(sprayT > 0){
+    sprayT -= dt;
+    if(sprayT <= 0){
+      sprayT = 0;
+      if(sprayOk) extinguish();
+      sprayOk = false; sprayTarget = null;
+    }
+  }
+
+  /* ── 救護人員推擔架小遊戲 ── */
+  if(rescue){
+    rescue.t += dt;
+    const MS = 195;
+    let dx = 0, dy = 0;
+    if(pointerActive){
+      const qx = pointerX - rescue.x, qy = pointerY - rescue.y;
+      const ql = Math.hypot(qx, qy);
+      if(ql > 6){ const k = Math.min(1, ql / 36); dx = qx / ql * k; dy = qy / ql * k; }
+    } else {
+      dx = (steerR ? 1 : 0) - (steerL ? 1 : 0);
+      dy = (walkD ? 1 : 0) - (walkU ? 1 : 0);
+      const l = Math.hypot(dx, dy);
+      if(l > 0){ dx /= l; dy /= l; }
+    }
+    if(dx || dy){
+      rescue.x = clamp(rescue.x + dx * MS * dt, 24, W - 24);
+      rescue.y = clamp(rescue.y + dy * MS * dt, 130, H - 100);
+    }
+    if(!rescue.carrying){
+      if(Math.hypot(rescue.x - rescue.ipx, rescue.y - rescue.ipy) < 30){
+        rescue.carrying = true;
+        floatText(rescue.x, rescue.y - 34, '傷者抬上擔架', '#9fe8ff');
+        tone(760, 0.10, 'triangle', 0.05, 980);
+      }
+    } else if(Math.hypot(rescue.x - player.x, rescue.y - player.y) < 50){
+      rescueDone();
+    }
+  }
+
+  /* ── 後車追撞：停車（靜止）又沒開警報器 → 後車直接撞上來 ──
+     開局還沒起步（hasDriven=false）不算停車 → 剛開局不會被後車追撞 */
+  const stopped = Math.abs(speed) < 6 && mode === 'drive' && hasDriven;
+  if(stopped) stopT += dt; else stopT = 0;
+  if(stopped && !siren && stopT > 1.0){
+    rearT -= dt;
+    if(rearT <= 0){
+      rearT = 1.7 + Math.random() * 1.3;
+      const tp = pickCarType(160);
+      rears.push({x: clamp(player.x + (Math.random() - 0.5) * 70, ROAD_L + 22, ROAD_R - 22), y: H + 90,
+                  w: tp.w, h: tp.h, type: tp, pal: tp.pal, sport: !!tp.sport,
+                  spd: 170 + Math.random() * 90, seed: Math.random() * 6.28});
+      floatText(clamp(player.x, 80, W - 80), player.y - 110, '後車追撞！', '#ff8a8a');
+    }
+  }
+  for(let i = rears.length - 1; i >= 0; i--){
+    const r = rears[i];
+    r.y -= r.spd * dt;
+    if(invuln <= 0 && Math.abs(r.x - player.x) < (player.w + r.w) / 2 - 6 &&
+       Math.abs(r.y - player.y) < (player.h + r.h) / 2 - 8){
+      hitObstacle('rear', r, r.type.pen, r.type.name);
+      continue;
+    }
+    if(r.y < -160) rears.splice(i, 1);
+  }
+
+  /* ── 路邊隨機火災點位：固定在路上（隨路面捲動），開到旁邊停車就能滅火 ── */
+  spotFireT -= dt;
+  if(spotFireT <= 0 && !stopped && !rescue && mode === 'drive'){
+    spotFireT = 6 + Math.random() * 7;
+    const side = Math.random() < 0.5 ? -1 : 1;
+    /* 先在 300 m 外的路上生成（畫面外），HUD 才有 300 m 預警可看 */
+    spotFires.push({x: side < 0 ? ROAD_L - 14 : ROAD_R + 14, y: player.y - 3600, w: 42, h: 34,
+                    burn: true, smoke: Math.random() * 6.28, side: side});
+  }
+  let fwM = null;
+  for(let i = spotFires.length - 1; i >= 0; i--){
+    const f = spotFires[i];
+    f.y += speed * dt;
+    if(f.y > H + 90){ spotFires.splice(i, 1); continue; }
+    /* 前方 300 m 內有火災現場 → 預警（提前減速停車） */
+    if(f.burn){
+      const m = (player.y - f.y) / 12;
+      if(m > 0 && m <= 300 && (fwM === null || m < fwM)) fwM = m;
+    }
+  }
+  fireWarnM = fwM === null ? null : Math.ceil(fwM);
+
   /* 敵車出生（只在開放的車道，且會抽車種） */
   spawnT -= dt;
-  if(spawnT <= 0){
+  if(spawnT <= 0 && !stopped && !rescue){
     const blocked = new Set();
     for(const e of enemies) if(e.y < 240) blocked.add(e.lane);
     const free = [];
@@ -750,6 +1104,7 @@ function update(dt){
         c.wreck = true; c.speed = 0; c.yielding = false;
         c.tilt = (Math.random() < 0.5 ? -1 : 1) * (0.26 + Math.random() * 0.22);
         c.smoke = Math.random() * 6.28;
+        c.burn = true; c.burnT = 0;                            /* 相撞後起火 */
         burst(c.x, c.y, '#ffd54a', 10);
         burst(c.x, c.y, '#ff7a3c', 7);
       }
@@ -874,13 +1229,27 @@ function update(dt){
         break;
       }
     }
-    if(state === 'playing' && invuln <= 0){
-      for(const pd of peds){
-        if(pd.flee) continue;                                   /* 已在避讓的路人不算碰撞 */
-        if(Math.abs(pd.x - player.x) < player.w / 2 + 9 && Math.abs(pd.y - player.y) < player.h / 2 - 4){
-          hitObstacle('ped', pd, PED_PEN, '路人');
-          break;
-        }
+  }
+  /* 路人：實際撞到幾個就算幾個骷髏頭（扣款仍走 hitObstacle 的無敵時間，一次撞一群只扣一次） */
+  if(state === 'playing' && mode !== 'deploy'){
+    const struck = [];
+    for(const pd of peds){
+      if(pd.flee) continue;                                   /* 已在避讓的路人不算碰撞 */
+      if(Math.abs(pd.x - player.x) < player.w / 2 + 9 && Math.abs(pd.y - player.y) < player.h / 2 - 4) struck.push(pd);
+    }
+    if(struck.length){
+      const first = struck[0], rest = struck.slice(1);
+      if(rest.length) peds = peds.filter(p => !rest.includes(p));
+      if(invuln <= 0){
+        hitObstacle('ped', first, PED_PEN, '路人');            /* 第一個：正常扣款 + 記骷髏 */
+      } else {
+        peds = peds.filter(p => p !== first);                  /* 無敵時間內撞到的：只計骷髏數 */
+        pedHits++;
+        burst(first.x, first.y, '#ff6b6b', 8);
+      }
+      for(const p of rest){ pedHits++; burst(p.x, p.y, '#ff6b6b', 8); }
+      if(rest.length && state === 'playing'){
+        floatText(player.x, player.y - 60, '撞到 ' + struck.length + ' 人', '#ff8a8a');
       }
     }
   }
@@ -890,6 +1259,7 @@ function update(dt){
   shake = Math.max(0, shake - dt * 55);
   flash = Math.max(0, flash - dt * 2.4);
   insFlash = Math.max(0, insFlash - dt);
+  foundMsgT = Math.max(0, foundMsgT - dt);
 }
 
 /* ───────── 繪圖：場景 ───────── */
@@ -1365,7 +1735,280 @@ function drawEnemies(){
       ctx.restore();
     }
     drawCar(e.x, e.y, e.w, e.h, e.pal, e.wreck ? (e.tilt || 0) : 0, false, e.sport);
+    if(e.burn) drawFlames(e);
   }
+}
+
+/* 傷者（救護車局才有） */
+function drawInjured(){
+  if(rescue){ if(!rescue.carrying) drawInjuredPerson(rescue.ipx, rescue.ipy); return; }
+  if(!injured) return;
+  const ip = injuredPos();
+  if(!ip || ip.y < -40 || ip.y > H + 40) return;
+  drawInjuredPerson(ip.x, ip.y);
+}
+
+/* 路邊火災點位（輪胎堆＋雜物，隨路面捲動） */
+function drawSpotFires(){
+  for(const f of spotFires){
+    if(f.y < -80 || f.y > H + 80) continue;
+    ctx.save();
+    /* 焦黑雜物堆（輪胎堆） */
+    ctx.fillStyle = '#1d2027';
+    ctx.beginPath(); ctx.ellipse(f.x, f.y + 9, 19, 7, 0, 0, 6.283); ctx.fill();
+    ctx.fillStyle = f.burn ? '#5d6474' : '#2c3038';
+    rr(f.x - 16, f.y - 6, 12, 15, 5); ctx.fill();
+    rr(f.x + 3, f.y - 2, 13, 12, 5); ctx.fill();
+    rr(f.x - 5, f.y - 14, 11, 13, 5); ctx.fill();
+    if(f.burn){
+      /* 火光映在路面上 */
+      const g = ctx.createRadialGradient(f.x, f.y, 3, f.x, f.y, 54);
+      g.addColorStop(0, 'rgba(255,150,50,.30)'); g.addColorStop(1, 'rgba(255,120,30,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(f.x, f.y, 54, 0, 6.283); ctx.fill();
+      drawFlames(f);
+    }
+    ctx.restore();
+  }
+}
+
+/* 遺失的救護車（停在路邊，等你把車停旁邊找回） */
+function drawLostAmbu(){
+  const lp = lostAmbuPos();
+  if(!lp || lp.y < -60 || lp.y > H + 80) return;
+  const img = SPR.ambu;
+  const sz = vehSize(img);
+  ctx.save();
+  ctx.globalAlpha = 0.4; ctx.fillStyle = '#000';
+  ctx.beginPath(); ctx.ellipse(lp.x + 2, lp.y + sz.h * 0.42, sz.w * 0.55, 7, 0, 0, 6.283); ctx.fill();
+  ctx.restore();
+  if(spriteOk(img)) drawSprite(img, lp.x, lp.y, sz.w, sz.h, 0.16);
+  else drawCar(lp.x, lp.y, sz.w, sz.h, PAL_PLAYER, 0.16, true);
+  /* 標記：閃爍圓圈＋「遺失的救護車」（靠邊時文字往內縮，不會被切掉） */
+  const rx = Math.min(26, W - lp.x - 6);
+  ctx.save();
+  ctx.globalAlpha = 0.35 + 0.45 * (0.5 + 0.5 * Math.sin(timeMs * 0.008));
+  ctx.strokeStyle = '#ff7b7b'; ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.ellipse(lp.x, lp.y + 4, rx, sz.h * 0.62, 0, 0, 6.283); ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.font = 'bold 11px ' + FONT;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const lx = Math.max(56, Math.min(W - 56, lp.x));
+  ctx.fillStyle = 'rgba(8,12,18,.72)';
+  rr(lx - 48, lp.y - sz.h * 0.5 - 26, 96, 20, 8); ctx.fill();
+  ctx.fillStyle = '#ffb0b0';
+  ctx.fillText('遺失的救護車', lx, lp.y - sz.h * 0.5 - 16);
+  ctx.restore();
+}
+
+/* 火焰（相撞後的起火車輛） */
+function drawFlames(e){
+  const fl = timeMs * 0.012 + (e.smoke || 0);
+  ctx.save();
+  for(let k = 0; k < 5; k++){
+    const ph = fl + k * 1.7;
+    const fx = e.x + Math.sin(ph * 1.3) * e.w * 0.34;
+    const fy = e.y + Math.cos(ph * 0.9) * e.h * 0.30;
+    const r = 6 + 4 * Math.abs(Math.sin(ph));
+    const g = ctx.createRadialGradient(fx, fy, 0, fx, fy, r * 1.9);
+    g.addColorStop(0, 'rgba(255,246,190,.95)');
+    g.addColorStop(0.45, 'rgba(255,150,40,.72)');
+    g.addColorStop(1, 'rgba(255,60,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(fx, fy, r * 1.9, 0, 6.283); ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* 後方追撞車 */
+function drawRears(){
+  for(const r of rears){
+    ctx.save();
+    ctx.globalAlpha = 0.35; ctx.fillStyle = '#000';
+    ctx.beginPath(); ctx.ellipse(r.x + 2, r.y + r.h * 0.42, r.w * 0.5, 6, 0, 0, 6.283); ctx.fill();
+    ctx.restore();
+    drawCar(r.x, r.y, r.w, r.h, r.pal, 0, false, r.sport);
+    /* 大燈（他在你後面，往你這邊照） */
+    ctx.save();
+    const g = ctx.createRadialGradient(r.x, r.y - r.h * 0.4, 0, r.x, r.y - r.h * 0.4, 46);
+    g.addColorStop(0, 'rgba(255,250,210,.32)'); g.addColorStop(1, 'rgba(255,250,210,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(r.x, r.y - r.h * 0.4, 46, 0, 6.283); ctx.fill();
+    ctx.restore();
+  }
+}
+
+/* 射水水柱 */
+function drawWaterJet(){
+  if(sprayT <= 0 || !sprayTarget || !player) return;
+  const e = sprayTarget;
+  const sx = player.x + sprayDir * (player.w * 0.40), sy = player.y - player.h * 0.10;
+  ctx.save();
+  ctx.lineCap = 'round';
+  for(let k = 0; k < 3; k++){
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.quadraticCurveTo((sx + e.x) / 2, (sy + e.y) / 2 - 28 - k * 9, e.x, e.y);
+    ctx.lineWidth = 5.5 - k * 1.5;
+    ctx.strokeStyle = 'rgba(160,230,255,' + (0.34 + 0.22 * Math.sin(timeMs * 0.03 + k)).toFixed(2) + ')';
+    ctx.setLineDash([15, 9]);
+    ctx.lineDashOffset = -timeMs * 0.4 - k * 8;
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  for(let k = 0; k < 7; k++){
+    const a = timeMs * 0.02 + k * 0.9;
+    ctx.fillStyle = 'rgba(205,242,255,.8)';
+    ctx.beginPath();
+    ctx.arc(e.x + Math.cos(a) * (11 + (k % 3) * 6), e.y + Math.sin(a) * (8 + (k % 2) * 6), 2.3, 0, 6.283);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* 躺在地上的傷者（上次撞到人的位置） */
+function drawInjuredPerson(x, y){
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(1.45, 1.45);
+  ctx.globalAlpha = 0.55; ctx.fillStyle = '#7a0d12';
+  ctx.beginPath(); ctx.ellipse(3, 5, 19, 7.5, 0, 0, 6.283); ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#11141a';
+  rr(-17, -6, 27, 12, 5); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.6)';
+  ctx.fillRect(-13, -2, 18, 2);
+  ctx.fillStyle = '#f2c9a0';
+  ctx.beginPath(); ctx.arc(14, 0, 6, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#2b3440';
+  ctx.beginPath(); ctx.arc(14, -1.4, 5.4, Math.PI, 0); ctx.fill();
+  const w = Math.sin(timeMs * 0.006) * 4;
+  ctx.strokeStyle = '#f2c9a0'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-2, -4); ctx.lineTo(-9 - w, -16); ctx.stroke();
+  ctx.restore();
+
+  ctx.save();
+  ctx.globalAlpha = 0.35 + 0.45 * (0.5 + 0.5 * Math.sin(timeMs * 0.008));
+  ctx.strokeStyle = '#ff5a5a'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(x, y, 25, 0, 6.283); ctx.stroke();
+  ctx.restore();
+}
+
+/* 救護人員＋擔架 */
+function drawRescueUnit(){
+  if(!rescue) return;
+  const x = rescue.x, y = rescue.y;
+  const sw = Math.sin(rescue.t * 11) * 3;
+  ctx.save();
+  /* 影子 */
+  ctx.globalAlpha = 0.35; ctx.fillStyle = '#000';
+  ctx.beginPath(); ctx.ellipse(x, y + 14, 27, 8, 0, 0, 6.283); ctx.fill();
+  ctx.globalAlpha = 1;
+
+  /* 擔架床 */
+  ctx.fillStyle = '#dfe7f1';
+  rr(x - 24, y + 1, 48, 12, 4); ctx.fill();
+  ctx.strokeStyle = 'rgba(40,60,85,.7)'; ctx.lineWidth = 1.2;
+  rr(x - 24, y + 1, 48, 12, 4); ctx.stroke();
+  ctx.fillStyle = '#8fa2b8';
+  for(const wx of [-15, 15]){
+    ctx.beginPath(); ctx.arc(x + wx, y + 15, 4, 0, 6.283); ctx.fill();
+  }
+  /* 擔架上的傷者 */
+  if(rescue.carrying){
+    ctx.fillStyle = '#11141a'; rr(x - 18, y - 4, 26, 10, 4); ctx.fill();
+    ctx.fillStyle = '#f2c9a0'; ctx.beginPath(); ctx.arc(x + 13, y + 1, 5, 0, 6.283); ctx.fill();
+  }
+  /* 兩位救護人員 */
+  for(const s of [-1, 1]){
+    const mx = x + s * 19, my = y - 12 + s * sw * 0.4;
+    ctx.strokeStyle = '#1b2430'; ctx.lineWidth = 3.2; ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(mx - 3, my + 6); ctx.lineTo(mx - 3 - sw * s, my + 16);
+    ctx.moveTo(mx + 3, my + 6); ctx.lineTo(mx + 3 + sw * s, my + 16);
+    ctx.stroke();
+    ctx.fillStyle = '#f3f7fc';                            /* 白衣 */
+    rr(mx - 7, my - 7, 14, 14, 5); ctx.fill();
+    ctx.strokeStyle = 'rgba(150,175,205,.7)'; ctx.lineWidth = 1;
+    rr(mx - 7, my - 7, 14, 14, 5); ctx.stroke();
+    ctx.fillStyle = '#e33b3b';                            /* 紅十字 */
+    ctx.fillRect(mx - 1.4, my - 4, 2.8, 8); ctx.fillRect(mx - 4, my - 1.4, 8, 2.8);
+    ctx.fillStyle = '#f2c9a0';
+    ctx.beginPath(); ctx.arc(mx, my - 11, 4.6, 0, 6.283); ctx.fill();
+    ctx.fillStyle = '#e33b3b';                            /* 紅帽 */
+    ctx.beginPath(); ctx.arc(mx, my - 12.4, 4.4, Math.PI, 0); ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* 前方 300 m 有火災現場的預警（提前減速、靠邊停車滅火） */
+function drawFireWarn(){
+  if(fireWarnM === null || rescue) return;
+  const blink = 0.5 + 0.5 * Math.sin(timeMs * 0.009);
+  const txt = '⚠ 前方 ' + fireWarnM + ' m 火災現場';
+  const sub = '靠路邊停車後才能滅火';
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = '700 16px ' + FONT;
+  const w2 = Math.max(ctx.measureText(txt).width, 132) + 34;
+  const y0 = 128;
+  ctx.fillStyle = 'rgba(38,14,4,' + (0.70 + 0.16 * blink).toFixed(2) + ')';
+  rr(W / 2 - w2 / 2, y0, w2, 52, 13); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,150,60,' + (0.40 + 0.5 * blink).toFixed(2) + ')';
+  ctx.lineWidth = 1.6;
+  rr(W / 2 - w2 / 2, y0, w2, 52, 13); ctx.stroke();
+  ctx.fillStyle = '#ffd39a';
+  ctx.fillText(txt, W / 2, y0 + 20);
+  ctx.font = '600 11px ' + FONT;
+  ctx.fillStyle = 'rgba(255,190,130,.88)';
+  ctx.fillText(sub, W / 2, y0 + 39);
+  ctx.restore();
+}
+
+/* 動作按鈕：滅火 / 送醫 / 找回車輛 */
+function drawActionBtn(){
+  const ak = actionKind();
+  if(!ak) return;
+  const b = ACTION_BTN;
+  const fire = ak === 'fire', rec = ak === 'recover';
+  const noP = !rec && gearIdx !== 1;
+  const pulse = 0.5 + 0.5 * Math.sin(timeMs * 0.006);
+  const glow = rec ? 'rgba(120,190,255,' : (fire ? 'rgba(255,150,50,' : 'rgba(60,220,170,');
+  ctx.save();
+  ctx.shadowColor = glow + (0.34 + 0.30 * pulse).toFixed(2) + ')';
+  ctx.shadowBlur = 20 + 10 * pulse;
+  const g = ctx.createLinearGradient(b.x, b.y, b.x, b.y + b.h);
+  g.addColorStop(0, rec ? '#8fc9ff' : (fire ? '#ffb347' : '#54e0b0'));
+  g.addColorStop(1, rec ? '#2f7fe0' : (fire ? '#e2621a' : '#12a37a'));
+  ctx.fillStyle = g;
+  rr(b.x, b.y, b.w, b.h, 15); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = rec ? '#08131f' : '#1a1206';
+  ctx.font = 'bold ' + (rec ? 21 : 22) + 'px ' + FONT;
+  ctx.fillText(rec ? '找回車輛' : (fire ? '滅　火' : '送　醫'), b.x + b.w / 2, b.y + b.h / 2 - 8);
+  ctx.font = '600 10.5px ' + FONT;
+  ctx.fillStyle = noP ? 'rgba(120,15,15,.95)' : (rec ? 'rgba(8,26,44,.8)' : 'rgba(30,22,8,.82)');
+  ctx.fillText(noP ? '⚠ 沒打 P 檔會滑走' : (touchUI ? '點一下' : (fire ? 'F ／ 點擊' : 'E ／ 點擊')), b.x + b.w / 2, b.y + b.h / 2 + 14);
+  ctx.restore();
+}
+
+/* 救護人員操控提示 */
+function drawRescueHint(){
+  if(!rescue) return;
+  const txt = rescue.carrying ? '抬回救護車' : '操縱救護人員 → 接觸傷者';
+  ctx.save();
+  ctx.font = '600 12.5px ' + FONT;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const w = ctx.measureText(txt).width + 26;
+  const x = W / 2 - w / 2, y = 104;
+  ctx.fillStyle = 'rgba(8,14,22,.86)';
+  rr(x, y, w, 26, 13); ctx.fill();
+  ctx.strokeStyle = 'rgba(90,220,180,.55)'; ctx.lineWidth = 1.2;
+  rr(x + 0.6, y + 0.6, w - 1.2, 24.8, 12.4); ctx.stroke();
+  ctx.fillStyle = '#a9f0d8';
+  ctx.fillText(txt, W / 2, y + 13.5);
+  ctx.restore();
 }
 
 /* 路人：螢光背心，橫越馬路 */
@@ -1620,6 +2263,21 @@ function drawHUD(){
   rr(barX, barY, Math.max(8, barW * ratio), barH, 3); ctx.fill();
 
   drawGearHUD();
+  drawActionBtn();
+  drawRescueHint();
+  drawFireWarn();
+  if(foundMsgT > 0){
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, foundMsgT * 2);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = '700 15px ' + FONT;
+    ctx.fillStyle = 'rgba(8,14,22,.82)';
+    const tw3 = ctx.measureText('救護車已找回 ・ 選單可選救護車').width + 28;
+    rr(W / 2 - tw3 / 2, 84, tw3, 34, 12); ctx.fill();
+    ctx.fillStyle = '#9fe8ff';
+    ctx.fillText('救護車已找回 ・ 選單可選救護車', W / 2, 102);
+    ctx.restore();
+  }
   drawTip();
 }
 
@@ -1765,6 +2423,7 @@ function drawGearHUD(){
 
 /* 底部提示（教學 / 換檔被拒） */
 function drawTip(){
+  if(rescue) return;            /* 救護人員下車時改顯示 drawRescueHint() */
   let text, rgb, alpha;
   if(!engineOn){
     text = touchUI ? '引擎熄火 ・ 點「點火」重新發動' : '引擎熄火 ・ 按 G 重新發動';
@@ -1927,24 +2586,46 @@ function drawMenu(){
   }
   for(let i = 0; i < VEHICLES.length; i++){
     const cx = VEH_X[i], cy = VEH_Y, cw = VEH_W, ch = VEH_H;
-    const sel = i === vehIdx;
     const v = VEHICLES[i];
+    const lock = vehLocked(i);
+    const sel = i === vehIdx && !lock;
     ctx.save();
     ctx.fillStyle = sel ? 'rgba(60,150,255,.20)' : 'rgba(255,255,255,.045)';
     rr(cx, cy, cw, ch, 14); ctx.fill();
-    ctx.strokeStyle = sel ? 'rgba(120,205,255,.95)' : 'rgba(255,255,255,.12)';
+    ctx.strokeStyle = sel ? 'rgba(120,205,255,.95)' : (lock ? 'rgba(255,120,120,.45)' : 'rgba(255,255,255,.12)');
     ctx.lineWidth = sel ? 1.8 : 1.1;
     rr(cx + 0.8, cy + 0.8, cw - 1.6, ch - 1.6, 13.4); ctx.stroke();
     if(spriteOk(v.img)){
       /* 縮圖＝遊戲內實際比例縮小（寬度一律相同 → 長度差別就是大小車差異） */
       const tw2 = 15, th2 = tw2 / (v.img.naturalWidth / v.img.naturalHeight);
+      ctx.globalAlpha = lock ? 0.28 : 1;
       ctx.drawImage(v.img, cx + cw / 2 - tw2 / 2, cy + 64 - th2, tw2, th2);
+      ctx.globalAlpha = 1;
     } else {
+      ctx.globalAlpha = lock ? 0.28 : 1;
       drawCar(cx + cw / 2, cy + 35, 28, 46, PAL_PLAYER, 0, true);
+      ctx.globalAlpha = 1;
+    }
+    if(lock){
+      /* 遺失中：鎖頭＋說明（要去里程 N m 處把車停旁邊找回） */
+      ctx.fillStyle = 'rgba(8,12,18,.55)';
+      rr(cx, cy, cw, ch, 14); ctx.fill();
+      ctx.save();
+      ctx.translate(cx + cw / 2, cy + 26);
+      ctx.strokeStyle = '#ff9a9a'; ctx.lineWidth = 2.2; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(0, -4, 6, Math.PI, 0); ctx.stroke();
+      ctx.fillStyle = '#ff9a9a';
+      rr(-8, -4, 16, 12, 3); ctx.fill();
+      ctx.restore();
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.font = '700 9.5px ' + FONT; ctx.fillStyle = '#ffb3b3';
+      ctx.fillText('遺失中', cx + cw / 2, cy + 50);
+      ctx.font = '600 8.5px ' + FONT; ctx.fillStyle = 'rgba(255,170,170,.9)';
+      ctx.fillText(lostAmbu.d + ' m 處', cx + cw / 2, cy + 58);
     }
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.font = (sel ? '700 10.5px ' : '600 10.5px ') + FONT;
-    ctx.fillStyle = sel ? '#dff1ff' : 'rgba(170,196,224,.72)';
+    ctx.fillStyle = lock ? 'rgba(255,150,150,.75)' : (sel ? '#dff1ff' : 'rgba(170,196,224,.72)');
     ctx.fillText(v.name, cx + cw / 2, cy + ch - 15);
     ctx.restore();
   }
@@ -2031,7 +2712,7 @@ function drawGameOver(){
   ctx.save();
   ctx.shadowColor = 'rgba(255,90,90,.55)'; ctx.shadowBlur = 22;
   ctx.fillStyle = '#ff6b6b'; ctx.font = 'bold 42px ' + FONT;
-  ctx.fillText('撞車了！', W/2, 212);
+  ctx.fillText(carLost ? '車輛遺失' : '撞車了！', W/2, 212);
   ctx.restore();
 
   ctx.fillStyle = 'rgba(160,186,214,.8)'; ctx.font = '600 13px ' + FONT;
@@ -2066,17 +2747,21 @@ function drawGameOver(){
   ctx.font = '600 13px ' + FONT; ctx.fillStyle = 'rgba(170,196,224,.85)';
   ctx.fillText('存檔金錢　' + moneyStr(money), W/2, 448);
 
+  const rowNote = (robotCrash || carLost);
   if(robotCrash){
-    ctx.font = 'bold 14px ' + FONT; ctx.fillStyle = '#ff6b6b';
-    ctx.fillText('救災機器人撞毀　-' + ROBOT_PEN.toLocaleString(), W/2, 470);
+    ctx.font = 'bold 13.5px ' + FONT; ctx.fillStyle = '#ff6b6b';
+    ctx.fillText('救災機器人撞毀　-' + ROBOT_PEN.toLocaleString(), W/2, 462);
+  } else if(carLost){
+    ctx.font = 'bold 13.5px ' + FONT; ctx.fillStyle = '#ff6b6b';
+    ctx.fillText('救護車滑出畫面　下一局沒有車禍報告', W/2, 462);
   }
   /* 本局／生涯紀錄 */
   ctx.font = '600 12px ' + FONT; ctx.fillStyle = 'rgba(170,196,224,.9)';
-  ctx.fillText('本局　骷髏 ×' + pedHits + '　金幣 ×' + coinCnt, W/2, 470 + (robotCrash ? 20 : 0));
+  ctx.fillText('本局　骷髏 ×' + pedHits + '　金幣 ×' + coinCnt, W/2, rowNote ? 480 : 470);
   ctx.font = '600 11px ' + FONT; ctx.fillStyle = 'rgba(150,178,208,.85)';
-  ctx.fillText('生涯　骷髏 ×' + career.kills + '　金幣 ×' + career.coins + '　' + career.km.toFixed(1) + ' km　' + career.runs + ' 場', W/2, 488 + (robotCrash ? 20 : 0));
+  ctx.fillText('生涯　骷髏 ×' + career.kills + '　金幣 ×' + career.coins + '　' + career.km.toFixed(1) + ' km　' + career.runs + ' 場', W/2, rowNote ? 496 : 488);
 
-  drawButton(110, 504, 200, 56, '回到主選單', touchUI ? '點一下' : 'Enter / 點擊');
+  drawButton(110, 512, 200, 54, '回到主選單', touchUI ? '點一下' : 'Enter / 點擊');
 }
 
 function drawOverlay(){
@@ -2100,9 +2785,15 @@ function render(){
   drawSpeedLines();
   drawCoins();
   drawLeftover();
+  drawSpotFires();
+  drawLostAmbu();
   drawEnemies();
+  drawRears();
+  drawInjured();
   drawPeds();
+  drawRescueUnit();
   drawPlayer();
+  drawWaterJet();
   drawSiren();
   drawParts();
   ctx.restore();
@@ -2170,6 +2861,17 @@ window.addEventListener('keydown', function(e){
   if(k === 'g' || k === 'G'){ ignite(); return; }
   if(state !== 'playing') return;
 
+  /* 動作按鈕（滅火 F / 送醫 E / 找回車輛） */
+  if(actionKind() && (k === 'f' || k === 'F' || k === 'e' || k === 'E')){
+    doAction();
+    return;
+  }
+  /* 救護人員下車時：↑↓ 改走動（保留 ↑↓ 給走路，不再換檔） */
+  if(rescue){
+    if(k === 'ArrowUp' || k === 'w' || k === 'W'){ walkU = true; return; }
+    if(k === 'ArrowDown' || k === 's' || k === 'S'){ walkD = true; return; }
+  }
+
   if(k === 'ArrowUp' || k === 'w' || k === 'W'){ shift(1); return; }
   if(k === 'ArrowDown' || k === 's' || k === 'S'){ shift(-1); return; }
   if(e.repeat) return;
@@ -2182,8 +2884,10 @@ window.addEventListener('keyup', function(e){
   if(k === ' ' || k === 'Spacebar') clutch = false;
   if(k === 'ArrowLeft' || k === 'a' || k === 'A') steerL = false;
   if(k === 'ArrowRight' || k === 'd' || k === 'D') steerR = false;
+  if(k === 'ArrowUp' || k === 'w' || k === 'W') walkU = false;
+  if(k === 'ArrowDown' || k === 's' || k === 'S') walkD = false;
 });
-window.addEventListener('blur', function(){ clutch = false; steerL = false; steerR = false; });
+window.addEventListener('blur', function(){ clutch = false; steerL = false; steerR = false; walkU = false; walkD = false; });
 /* 手機切到別的分頁／鎖屏：自動暫停（回著畫面點一下就繼續） */
 document.addEventListener('visibilitychange', function(){
   if(document.hidden && state === 'playing'){
@@ -2212,7 +2916,10 @@ cvs.addEventListener('pointerdown', function(e){
     if(hitRect(p, SHOP_JH)){ askJiahong(); return; }
     for(let i = 0; i < VEHICLES.length; i++){
       if(hitRect(p, {x: VEH_X[i], y: VEH_Y, w: VEH_W, h: VEH_H})){
-        if(i !== vehIdx){ vehIdx = i; saveSave(); ac(); tone(560, 0.07, 'triangle', 0.04, 720); }
+        if(vehLocked(i)){
+          floatText(VEH_X[i] + VEH_W / 2, VEH_Y + VEH_H + 16, '救護車遺失中 ・ ' + lostAmbu.d + ' m 處找回', '#ffb0b0');
+          tone(200, 0.12, 'sawtooth', 0.03, 150);
+        } else if(i !== vehIdx){ selectVeh(i); }
         return;
       }
     }
@@ -2223,6 +2930,9 @@ cvs.addEventListener('pointerdown', function(e){
   if(state === 'paused'){ state = 'playing'; return; }
   if(state === 'playing'){
     const p = canvasPos(e);
+    /* 動作按鈕（滅火 / 送醫 / 找回車輛）優先 */
+    const ak = actionKind();
+    if(ak && hitRect(p, ACTION_BTN)){ doAction(); ac(); return; }
     /* 觸控按鈕：按鈕區優先，按到按鈕就不算轉向 */
     if(touchUI){
       if(hitRect(p, TB_CLUTCH)){ clutch = true; clutchHoldId = e.pointerId; return; }
@@ -2234,18 +2944,19 @@ cvs.addEventListener('pointerdown', function(e){
       if(p.y > 600) return;                     /* 底部按鈕帶：不當成轉向拖曳 */
     }
     pointerActive = true;
-    pointerX = p.x;
+    pointerX = p.x; pointerY = p.y;
   }
 });
 cvs.addEventListener('pointermove', function(e){
   if(!pointerActive) return;
-  pointerX = canvasPos(e).x;
+  const q = canvasPos(e);
+  pointerX = q.x; pointerY = q.y;
 });
 function endPointer(e){
   if(e && e.pointerId === clutchHoldId){ clutch = false; clutchHoldId = null; }
   if(!pointerActive) return;
   pointerActive = false;
-  if(player && state === 'playing'){
+  if(player && state === 'playing' && !rescue && canLateral()){
     const x = canvasPos(e).x;
     /* 放開手指：車就停在放手的位置（不再吸附到車道中心） */
     player.targetX = x;
@@ -2311,6 +3022,20 @@ window.__jisu = {
   get engineOn(){ return engineOn; },
   get stallT(){ return stallT; },
   get pedHits(){ return pedHits; },
+  get spotFires(){ return spotFires.map(f => ({x: f.x, y: f.y, burn: f.burn})); },
+  get lostAmbu(){ return lostAmbu; },
+  get vehLocked(){ return VEHICLES.map((v, i) => vehLocked(i)); },
+  get recoverPos(){ return lostAmbuPos(); },
+  get fireWarnM(){ return fireWarnM; },
+  get braking(){ return braking; },
+  get autoMerge(){ return autoMerge; },
+  get leftover(){ return leftover ? {x: Math.round(leftover.x), y: Math.round(leftover.y), w: leftover.w} : null; },
+  get canLateral(){ return canLateral(); },
+  spawnSpotFire(x, y){ spotFires.push({x: x == null ? ROAD_R + 30 : x, y: y == null ? 300 : y, w: 46, h: 34,
+                     burn: true, smoke: 0, side: 1}); return spotFires.length; },
+  clearSpotFires(){ spotFires = []; return true; },
+  setLostAmbu(d, x){ lostAmbu = (d == null) ? null : {d: +d, x: +(x || 388)}; saveSave(); return lostAmbu; },
+  selectVeh(i){ return selectVeh(i); },
   get coinCnt(){ return coinCnt; },
   get career(){ return JSON.parse(JSON.stringify(career)); },
   spawnCoin(dx, dy){ coins.push({x: (player ? player.x : 210) + (dx || 0), y: (player ? player.y : 600) - 4 + (dy || 0), r: 12, t: 0}); },
@@ -2329,6 +3054,30 @@ window.__jisu = {
   hitTest(kind){ if(kind === 'ped') hitObstacle('ped', peds[0] || {}, PED_PEN, '路人'); else hitObstacle('car', enemies[0], enemies[0] ? enemies[0].type.pen : 5000, ''); },
   hit(pen){ hitObstacle('car', {}, pen, 'test'); },
   die(){ gameOver(); },
+  /* 滅火 / 送醫 / 後車追撞 的測試介面 */
+  get fireBtn(){ return actionKind(); },
+  get sprayT(){ return sprayT; },
+  get bonusScore(){ return bonusScore; },
+  get rears(){ return rears.map(r => ({x: Math.round(r.x), y: Math.round(r.y), type: r.type.id, spd: Math.round(r.spd)})); },
+  get rescue(){ return rescue ? {x: Math.round(rescue.x), y: Math.round(rescue.y), carrying: !!rescue.carrying, ipx: Math.round(rescue.ipx), ipy: Math.round(rescue.ipy)} : null; },
+  get injuredPos(){ const q = injuredPos(); return q ? {x: Math.round(q.x), y: Math.round(q.y)} : null; },
+  get carLost(){ return carLost; },
+  get noDocsSave(){ return noDocsSave; },
+  get injuredAt(){ return injuredAt ? {d: injuredAt.d, x: injuredAt.x} : null; },
+  get slideInfo(){ return {v: Math.round(slideV), dir: slideDir, mode: slideMode}; },
+  get dist(){ return dist; },
+  get burns(){ return enemies.filter(e => e.burn).length; },
+  get vehIdx(){ return vehIdx; },
+  spawnWreck(x, y, burn){
+    const tp = CAR_TYPES[1];
+    enemies.push({type: tp, lane: 1, x: x, y: y, w: tp.w, h: tp.h, pal: tp.pal, sport: false,
+                  speed: 0, base: 0, yr: 1, side: -1, yielding: false, seed: 0,
+                  wreck: true, tilt: 0.3, smoke: 1.2, burn: !!burn});
+  },
+  pressAction(){ return doAction(); },
+  setGear(i){ gearIdx = clamp(i | 0, 0, GEAR_NAMES.length - 1); if(gearIdx >= 3) hasDriven = true; },
+  setBase(i, v){ const e = enemies[i]; if(e){ e.base = v; e.speed = v; } return !!e; },
+  setDist(v){ dist = Math.max(0, +v || 0); },
   pick(spd){ return pickCarType(spd).id; },
   spawn(id, y, lane, yr){
     const tp = CAR_TYPES.find(t => t.id === id) || CAR_TYPES[0];
@@ -2339,6 +3088,8 @@ window.__jisu = {
       yr: yr === undefined ? 0 : yr, side: ln === 0 ? -1 : (ln === 2 ? 1 : -1), yielding: false, seed: 0});
   },
   spawnPed(side){ peds.push({x: side < 0 ? ROAD_L - 14 : ROAD_R + 14, y: player.y - 240, dir: side < 0 ? 1 : -1, sp: 160, ph: 0}); },
+  spawnPedsAt(list){ for(const o of list) peds.push({x: o.x, y: o.y, dir: 0, sp: 0, ph: 0, flee: false}); return peds.length; },
+  clearPeds(){ peds = []; return true; },
   get floats(){ return floats.map(f => f.text); },
   get spawns(){ return JSON.stringify(spawnCounts); },
   get sirenOn(){ return siren; },
