@@ -810,17 +810,24 @@ function hitObstacle(kind, obj, pen, label){
     return;
   }
 
-  /* 先扣保險金，保險金不足才扣一份文件 */
+  /* 先扣保險金；撞到車（car/rear）保險不足才扣一份文件，撞到人只扣錢不扣文件 */
+  const isCar = (kind === 'car' || kind === 'rear');
   if(insurance >= pen){
     insurance -= pen;
     insLoss = pen; insLostDoc = false;
     floatText(player.x, player.y - 74, '-' + pen.toLocaleString(), '#ff8a8a');
   } else {
-    insLoss = insurance; insLostDoc = true;
+    insLoss = insurance;
     insurance = 0;
-    docHp = Math.max(0, docHp - 1);
-    const willDeploy = docHp <= 0 && VEHICLES[vehIdx].robot && mode === 'drive';
-    if(!willDeploy) floatText(player.x, player.y - 74, docHp > 0 ? '文件 -1' : '文件耗盡', '#ffd166');
+    if(isCar){
+      insLostDoc = true;
+      docHp = Math.max(0, docHp - 1);
+      const willDeploy = docHp <= 0 && VEHICLES[vehIdx].robot && mode === 'drive';
+      if(!willDeploy) floatText(player.x, player.y - 74, docHp > 0 ? '文件 -1' : '文件耗盡', '#ffd166');
+    } else {
+      insLostDoc = false;   /* 撞到人：只扣錢，不動文件 */
+      floatText(player.x, player.y - 74, '保險不足！', '#ff5a5a');
+    }
   }
   insFlash = 1.8;
 
